@@ -12,10 +12,10 @@ const BANNER = String.raw`
 |_|\_\   |_|  |_|       |_|  |_| |_|/_/\_\
 `;
 
-const sections = [
-  {to: '/blog/', color: 'cyan', title: 'Blog', text: 'Research write-ups and notes on kernel internals, ETW and EDR, newest first.'},
-  {to: '/blog/tags/', needsPosts: true, color: 'pink', title: 'Topics', text: 'Browse posts by topic: windows, etw, edr, kernel and more.'},
-  {href: 'https://github.com/k4r4nx', color: 'yellow', title: 'GitHub', text: 'Proof-of-concepts and tools from the posts.'},
+const contact = [
+  {label: 'x', value: '@K4R4NX', href: 'https://x.com/K4R4NX'},
+  {label: 'linkedin', value: 'mrunalkaran', href: 'https://www.linkedin.com/in/mrunalkaran'},
+  {label: 'discord', value: 'k4r4nx'},
 ];
 
 export default function Home() {
@@ -25,18 +25,35 @@ export default function Home() {
       <main className={styles.wrap}>
         <pre className={styles.banner} role="img" aria-label={siteConfig.title}>{BANNER}</pre>
         <p className={styles.prompt}>
-          <span className={styles.user}>k4r4nx@research</span>:<span className={styles.path}>~</span>$ whoami
+          <span className={styles.user}>k4r4nx@lab</span>:<span className={styles.path}>~</span>$ whoami
         </p>
-        <h1 className={styles.tagline}>{siteConfig.tagline}</h1>
+        <h1 className={styles.tagline}>detection engineer</h1>
 
-        <div className={styles.cards}>
-          {sections.filter((s) => !s.needsPosts || siteConfig.customFields.hasPosts).map((s) => (
-            <Link key={s.title} to={s.to} href={s.href} className={`${styles.card} ${styles[s.color]}`}>
-              <span className={styles.cardTitle}>{s.title} →</span>
-              <span className={styles.cardText}>{s.text}</span>
-            </Link>
-          ))}
+        <p className={styles.prompt}>
+          <span className={styles.user}>k4r4nx@lab</span>:<span className={styles.path}>~</span>$ cat about.txt
+        </p>
+        <div className={styles.about}>
+          <p>I work on Windows detection, mostly kernel telemetry and ETW. I like knowing exactly what the OS saw before trusting an alert.</p>
+          <p>AFK, I'm usually at a coffee shop or a car meet.</p>
         </div>
+
+        <p className={styles.prompt}>
+          <span className={styles.user}>k4r4nx@lab</span>:<span className={styles.path}>~</span>$ cat contact.txt
+        </p>
+        <dl className={styles.contact}>
+          {contact.map((c) => (
+            <React.Fragment key={c.label}>
+              <dt>{c.label}</dt>
+              <dd>{c.href ? <Link href={c.href} className={styles.link}>{c.value}</Link> : c.value}</dd>
+            </React.Fragment>
+          ))}
+        </dl>
+
+        <p className={styles.prompt}>
+          <span className={styles.user}>k4r4nx@lab</span>:<span className={styles.path}>~</span>${' '}
+          <Link to="/blog/" className={styles.cd}>cd blog/</Link>
+          <span className={styles.cursor} aria-hidden="true" />
+        </p>
       </main>
     </Layout>
   );

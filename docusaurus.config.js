@@ -21,16 +21,10 @@ const neonCode = {
   ],
 };
 
-import fs from 'node:fs';
-
-/* The Topics page exists only once blog/ holds a post (a <date>-<slug>/ folder or a .md/.mdx file). */
-const hasPosts = fs.existsSync('blog') && fs.readdirSync('blog', {withFileTypes: true})
-  .some((e) => e.isDirectory() || /\.mdx?$/.test(e.name));
-
 /** @type {import('@docusaurus/types').Config} */
 const config = {
   title: 'k4r4nx',
-  tagline: 'Windows internals, ETW and offensive security research',
+  tagline: 'Detection engineering and Windows internals research',
   favicon: 'https://github.com/k4r4nx.png', // GitHub profile picture
 
   future: {v4: true},
@@ -43,7 +37,6 @@ const config = {
   trailingSlash: true,
 
   onBrokenLinks: 'throw',
-  customFields: {hasPosts},
 
   i18n: {defaultLocale: 'en', locales: ['en']},
 
@@ -86,8 +79,8 @@ const config = {
     ],
   ],
 
-  // Click-to-zoom for images (src/clientModules/imageZoom.js)
-  clientModules: ['./src/clientModules/imageZoom.js'],
+  // Click-to-zoom for images, and the reading progress line on posts (src/clientModules/)
+  clientModules: ['./src/clientModules/imageZoom.js', './src/clientModules/readingProgress.js'],
 
   themes: [
     [
@@ -113,7 +106,6 @@ const config = {
         hideOnScroll: false,
         items: [
           {to: '/blog/', label: 'Blog', position: 'left', activeBaseRegex: '^/blog/(?!tags)'},
-          ...(hasPosts ? [{to: '/blog/tags/', label: 'Topics', position: 'left'}] : []),
           {href: 'https://github.com/k4r4nx', label: 'GitHub', position: 'right'},
         ],
       },

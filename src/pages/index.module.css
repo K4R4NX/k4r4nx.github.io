@@ -32,38 +32,46 @@
   margin-bottom: 40px;
 }
 
-.cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 16px;
+.about {
+  max-width: 68ch;
+  margin: 0 0 32px;
+  padding-left: 16px;
+  border-left: 3px solid var(--c-cyan);
+  color: var(--foreground);
 }
+.about p { margin: 0 0 10px; }
 
-.card {
-  --c: var(--accent);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 18px 20px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--c);
-  border-radius: var(--radius);
-  color: var(--foreground);
-  transition: box-shadow 0.15s, border-color 0.15s;
-}
-.card:hover {
-  text-decoration: none;
-  color: var(--foreground);
-  border-color: var(--c);
-  box-shadow: 0 0 calc(var(--glow) * 1.5) color-mix(in srgb, var(--c) 35%, transparent);
-}
-.cardTitle {
-  color: var(--c);
+.link {
+  color: var(--c-cyan);
   font-weight: 700;
-  text-shadow: 0 0 var(--glow) color-mix(in srgb, var(--c) 50%, transparent);
+  text-shadow: 0 0 var(--glow) color-mix(in srgb, var(--c-cyan) 50%, transparent);
 }
-.cardText { color: var(--muted); font-size: 0.92em; }
+.link:hover { color: var(--c-yellow); text-decoration: none; }
 
-.cyan { --c: var(--c-cyan); }
-.pink { --c: var(--c-pink); }
-.yellow { --c: var(--c-yellow); }
+.cd {
+  color: var(--c-cyan);
+  font-weight: 700;
+  text-shadow: 0 0 var(--glow) color-mix(in srgb, var(--c-cyan) 50%, transparent);
+}
+.cd:hover { color: var(--c-yellow); text-decoration: none; }
+
+.cursor {
+  display: inline-block;
+  width: 0.6em;
+  height: 1.1em;
+  margin-left: 4px;
+  vertical-align: text-bottom;
+  background: var(--c-cyan);
+  box-shadow: 0 0 var(--glow) color-mix(in srgb, var(--c-cyan) 60%, transparent);
+  animation: blink 1s steps(1) infinite;
+}
+@keyframes blink { 50% { opacity: 0; } }
+
+.contact {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 24px;
+  margin: 0 0 32px;
+}
+.contact dt { color: var(--muted); font-weight: 400; }
+.contact dd { margin: 0; color: var(--foreground); }

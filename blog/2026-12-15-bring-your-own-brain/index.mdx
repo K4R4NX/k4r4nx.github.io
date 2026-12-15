@@ -1,0 +1,467 @@
+---
+slug: bring-your-own-brain
+title: "Bring Your Own Brain: Building an EDR on WESP"
+subtitle: "WESP gives you the signals. Connecting the dots is your job."
+description: "WESP gives you the signals. Connecting the dots is your job."
+image: ./img/wesp-architecture.png
+date: 2026-12-15
+draft: false
+authors: [k4r4nx]
+tags: [windows, wesp, edr, elam, kernel, detection-engineering]
+---
+
+import KernelCode from './_KernelCode';
+
+**TL;DR.** Windows Endpoint Security Platform (WESP) moves an EDR's kernel sensors and inline decisions into Microsoft's binaries. `wesp_elam.sys` guards the boot, `wesp.sys` evaluates rules inline at runtime, and `espclient.dll` is a product's only interface. Per event, a product's rules decide in the kernel whether to report the operation, mark it for later rules, let it pass silently, or refuse it. Context keys carry state between a few events in the kernel, and subrule trees sort each event among related rules, enough for a short multi-stage rule. Everything else stays in user mode (building sets of values, timers, enriched history, network context and response). I reverse engineered WESP, built a small EDR on it, and tested where that line falls for each kind of rule, from one event to correlation. Every result here comes from my own tests on a test-signed lab VM running Insider builds. It is research, not a product.
+
+{/* truncate */}
+
+**Standing on shoulders.** WESP's internals are well covered by [marcosd4h's wesp-research](https://github.com/marcosd4h/wesp-research) and earlier write-ups by [Jonny Johnson](https://jonny-jhnson.dev/blog/a-first-look-inside-the-windows-endpoint-security-platform/) and [0xdbgman](https://0xdbgman.github.io/posts/wesp-ms-new-way-to-build-edrs/). I focus on how the pieces fit when you build on them.
+
+---
+
+## Part 1: The architecture
+
+### What moves into Microsoft's binaries
+
+A conventional EDR ships its own kernel driver (process, thread, image-load, object and registry callbacks and a minifilter), usually with an early-launch (ELAM) driver for boot, and reads ETW from user mode. WESP moves the sensors and the inline decision into Microsoft-signed binaries, and the vendor supplies rules saying what to report, tag or refuse.
+
+At Fal.Con 2026, CrowdStrike demonstrated what deciding in Microsoft's driver buys. An "EDR killer" unhooked the product's own kernel callbacks, and WESP still blocked the malware. A second demo blocked a known-vulnerable driver at boot, by my reading the job of `wesp_elam.sys`.
+
+If you have built on ETW, you might expect another asynchronous event stream. It is one, with a difference. WESP's rules decide during the operation and can refuse it. ETW still reports a refused process as a start, then a stop whose exit status is the deny's status. The process's own code never ran, so an ETW pipeline should read that pair as a block (kernel code 3, Part 3).
+
+### Two drivers and a DLL
+
+WESP ships as three Microsoft-signed files (two kernel drivers that split the work by time, and one user-mode library). `wesp_elam.sys` loads first, as an ELAM driver, and screens boot drivers and early registry activity before ordinary boot drivers run. `wesp.sys` takes over during boot and watches processes, threads, image loads, files, registry and handles until shutdown. The library, `espclient.dll`, is what a security product loads to install rules and receive events.
+
+![WESP architecture](./img/wesp-architecture.png)
+
+*Figure 1. WESP's pieces. `wesp_elam.sys` at boot (left), `wesp.sys` at runtime (right), and `espclient.dll` in user mode.*
+
+| Binary | Where it runs | What it does |
+|---|---|---|
+| `wesp_elam.sys` | ELAM tier, early boot | `IoRegisterBootDriverCallback` (classifies each `BdCbInitializeImage`) and a `CmRegisterCallbackEx` registry filter, both run against the early-boot (lifetime-4) rules |
+| `wesp.sys` | From boot to shutdown | `PsSetCreateProcessNotifyRoutineEx2`, `PsSetCreateThreadNotifyRoutineEx`, `PsSetLoadImageNotifyRoutineEx`, `ObRegisterCallbacks` and `CmRegisterCallbackEx` callbacks plus a minifilter (`FltRegisterFilter`), the rule engine, inline deny, per-client queues and the `\EspFilterPort` control plane |
+| `espclient.dll` | In the client's process | 120 `Esp*` exports to register, build rules, filters and collections, and drain queues (The client library) |
+
+**One rule engine, two places.** Both drivers' symbols name the same Rust rule engine (`RuleEngine::process_event_internal`), so rules evaluate the same way at boot and at runtime, with different sensors.
+
+**One interface.** A client never opens the drivers. Every `Esp*` call goes through `espclient.dll`, which talks to `wesp.sys` over one filter communication port, `\EspFilterPort`. The library builds rules in memory and compiles each rule's filters client-side into a binary decision diagram (BDD), a branching graph of yes/no tests with identical branches merged. The kernel walks it once per event to reach the rule's result. The library then sends the compiled rules in one `EspUpdateRules` call.
+
+What a client registers is data, not code. The kernel checks each rule when it is installed, then per event only walks that decision diagram, with a fixed set of tests (equals, not equals and a glob on strings, six relational and four bit tests on numbers, and key and collection checks). Anything richer (regular expressions, a script engine like Lua, YARA scanning, your own native code) runs in user mode.
+
+### At boot: `wesp_elam.sys`
+
+![One boot, step by step](./img/wesp-boot.png)
+
+*Figure 2. One boot, from the ELAM tier to a connected client.*
+
+`wesp_elam.sys` starts the same rule engine as `wesp.sys`, creates the `\WespElamQueue` staging section, registers its registry callback and only then arms its boot-driver callback (`IoRegisterBootDriverCallback`).
+
+- **Rules first.** The early-boot rules (lifetime 4, see The client library) are loaded before either callback is armed, so no boot driver is checked against an empty rule set. A boot-driver rule must use that lifetime, and registry rules can use it too (Boot-time protection, Part 3).
+- **It judges what Windows hands it,** the image name, registry path, image hash and certificate publisher and issuer (`BDCB_IMAGE_INFORMATION`).
+- **A deny can only add distrust.** Windows labels a boot driver unknown, known good, known bad, or known bad but boot-critical, and a deny sets one of the two bad labels through its disposition (The event model). I did not test whether another action can mark a driver good.
+- **The label is all a deny sets,** and Windows' early-launch policy decides what loads. Under the default policy, labelling a test-signed boot-start driver of mine "bad" by image hash stopped it before its entry point ran. The boot-critical label let it start, and so did a re-signed copy with one byte changed, which no longer matched the hash.
+- **Imported DLLs are judged, not stopped.** Through a persistent queue (The client library), the client received every boot-start image, the DLLs the drivers import included. A deny on an imported DLL labelled it bad, yet the DLL and the driver importing it both loaded.
+- **Capture has a limit at boot.** One rule can capture path, signer and hash together, but `espclient.dll` refuses a boot rule capturing more than one of the event's numeric fields, before the rule reaches the driver.
+
+### At runtime: `wesp.sys`
+
+Once loaded, `wesp.sys` watches the running system.
+
+- **Sensors.** The callbacks above plus a minifilter whose pre/post callbacks (through e.g. `EspFsFilePreCreate`) raise the file-system, volume, named-pipe and mailslot events.
+- **Per-client queues** hold matched events until the client drains them. Each notification carries an instance number from one system-wide counter, assigned when the kernel builds it, and a rule can also capture the event's kernel time, a timestamp taken at the same moment. Deliveries can arrive well after that time, so a client that needs order should sort by the instance number, not by arrival.
+
+### The client library: `espclient.dll`
+
+A client registers and connects (`EspRegisterClient`, `EspConnectClient`), creates queues (`EspCreateEventQueue`, drained through `EspConnectEventQueueWithCallback` or an I/O completion port, each notification completed with `EspCompleteEventNotification`), builds rules with `EspCreateRule` and pushes them, several at once if needed, with `EspUpdateRules`. Every rule and queue has a **lifetime**.
+
+| Lifetime | Rule survives | Notes |
+|---|---|---|
+| 1 | Nothing: dies with the client | A transient deny stopped applying within milliseconds of the client being killed, on an idle machine |
+| 2 | The client's death, not a reboot | Kept enforcing however the client ended (clean exit, kill, crash or service stop). Not stored in the registry |
+| 3 | Reboots | Persisted in the registry, loaded by `wesp.sys` at boot |
+| 4 | Reboots, and enforced from early boot | Same store as 3, and `wesp_elam.sys` also enforces it, for registry and boot-driver rules, before `wesp.sys` loads |
+
+Queues take lifetimes 1 to 3, and a notifying rule may not outlive its queue, so lifetimes 3 and 4 need a lifetime-3 queue.
+
+### The event model
+
+Every sensor emits a numbered **event code**, and a rule targets exactly one. On build 29716 there are 46.
+
+| Codes | Family | Refuse? |
+|---|---|---|
+| 1, 2, 3 | Thread create, start, terminate | No |
+| 1000, 1001, 1002 | Process create, terminate, image load | 1000 only |
+| 2000–2004 | File object: create (pre-op), open (post-create), read, write, cleanup | 2000–2003 |
+| 3000–3011 | File-system operations: section, query/set info, set security, query directory, FSCTL, set EA, query-open (3007), lock/unlock, KTM commit/rollback | 3000–3006, 3008. 3007 modify only |
+| 4000–4002 | Volume mount, dismount, FSCTL | 4000, 4002 |
+| 5000, 6000 | Named pipe and mailslot create | Yes |
+| 7000–7014 | Registry: 7000 create key, 7001 open key, 7002 delete key, 7003 set value, 7004 delete value, through restore, save, hive load and key/value enumeration | All |
+| 8000, 8001 | Handle create and duplicate | Modify only |
+| 9000 | Boot driver load (`wesp_elam.sys` only) | Label only (At boot) |
+
+Each code has a capability record. Bit `0x02` allows a deny and, by my reading of the codes carrying them, `0x08` notify on completion and `0x10` inline modify. It is checked at install and again when the persisted store reloads at boot (`RuleAction::from_incoming`). A rule whose action its event code does not allow is refused as an invalid argument, and an `EspUpdateRules` call containing it installs nothing.
+
+On build 29716, 32 codes accept a plain deny, marked in the table. 3007, 8000 and 8001 accept only a *modify* rule (for handles, one that rewrites the desired access).
+
+Events carry **objects** (acting thread and process, target process, file object → stream → file → volume → disk, registry key, token), and a rule names the properties it wants by class and id (process `CommandLine` = 1, `ProcessId` = 6, `ImagePath` = 20).
+
+Most events are raised in flight. Image load (1002), process terminate (1001) and a few others (KTM commit/rollback, volume dismount) are raised after the operation and can only report it, which is why a deny on one is refused at install. File open (2001) is raised after the create too, but it is the exception. Its deny cancels the open, though a newly created file stays.
+
+For an image load, refuse the create request that opens the DLL (2000) or its mapping section (3000) instead. In my lab both stopped `LoadLibrary`. A 3000 refusal reaches the caller as error 1450, insufficient resources, not access denied, because `wesp.sys` completes a refused section request with `STATUS_INSUFFICIENT_RESOURCES`, whatever the rule's disposition.
+
+A matching rule's action decides what happens. The kernel scans a client's rules for that event code in order and stops at the first match, unless that match is a tag. Notify queues the event without making the operation wait. Tag applies its key updates (context keys, Part 2) and is the only action that keeps scanning. Exclude ends the scan silently, with no keys or notification, so it works as a built-in allow-list above your own deny, and it never hides the event from other clients. Deny refuses the operation with the status chosen at install (its disposition, kernel code 2 in Part 3). A deny with a queue also notifies.
+
+<KernelCode n={1} card={{"headers":{"":"wesp.sys · RuleEngine::process_event_internal · build 29716 · condensed"},"segments":[{"type":"code","letter":"","lang":"c","code":"for (rule : client->rules[event_code]) {           // in the client's order\n    if (!all_filters_true(rule, event)) continue;  // filters are ANDed\n    if (rule->action == EXCLUDE)\n        goto end_of_pass;                          // no keys, no notification\n    if (!apply_key_updates(rule, event))           // e.g. a Create on a key that exists\n        goto end_of_pass;                          // the event is lost for this client\n    if (rule->action == TAG)\n        continue;                                  // the only action that scans on\n    if (rule->action == NOTIFY || rule->queue)\n        queue_async_notification(rule, event);     // an enqueue; nothing waits\n    if (rule->action == DENY)\n        outcome = rule->disposition;               // see kernel code 2\n    goto end_of_pass;\n}","marks":{"4":{"glyphs":["①"],"band":true},"5":{"glyphs":[],"band":true}}}],"after":[]}}>
+
+- ① L5–6, key updates are part of the match. If one fails (a Create on an existing key, an Arith on a missing key or a string), the pass ends, so the client loses the notification and lower rules, while the operation goes ahead and other clients still see it.
+
+</KernelCode>
+
+*Kernel code 1. The rule scan. In my live tests a client got one notification per event, even with a tag rule above the match.*
+
+### What WESP doesn't give you
+
+On these preview builds, WESP lacks the following.
+
+- **No network or DNS** sensors. Those still come from ETW.
+- **No timers.** Keys never expire, and nothing fires when time passes. A rule can store a time in a key and, when a later event arrives, compare it plus an offset with that event's time (property 3, the kernel time read when the event is raised). So a kernel rule can refuse a step within a window of an earlier one, but only user mode can act when an expected event never arrives, once event time passes the window's end.
+- **No deep history.** An event carries every ancestor generation you ask for, but the chain stops at the first ancestor that has gone (Ancestry, Part 3), with no enrichment (such as signers or hashes) and nothing from an hour ago.
+- **No regular expressions.** Kernel string filters (equals, not equals, a wildcard glob) all ignore case, so regex runs in user mode, and so does case-sensitive matching unless the values sit in a string collection created case-sensitive (Collections, Part 2).
+- **No response.** Killing a tree, quarantining a file or raising an incident is the product's code.
+
+**WESP gives you the signals. Connecting the dots is your job.**
+
+From what I ran, I think the line is simple. The kernel never waits for the client, so only what is armed there in advance can stop an operation. Logic and correlation belong in user mode, and the kernel should get only cheap pre-filters and the blocks that must win the race.
+
+---
+
+## Part 2: What I built on it
+
+### The engine I built
+
+WESP's kernel rule engine is a boolean filter over one event plus a few keys. The EDR adds the rest in one user-mode process, the agent, whose detection logic I call the engine. Its rules are written in one rule language with the usual event-query sequence semantics (ordered stages, a time window, `until`, `lineage` and `by:` joins), and a compiler splits each rule between WESP and the engine (Figure 3).
+
+![The EDR on WESP](./img/edr-architecture.png)
+
+*Figure 3. The EDR. Only WESP runs in the kernel. A compiler splits each rule between WESP and one user-mode process.*
+
+### What a rule is made of
+
+A WESP rule is an `ESP_RULE_DESCRIPTOR` (0x468 bytes) passed to `EspCreateRule`.
+
+| Offset | Field | Values |
+|---|---|---|
+| +0x10 | order | Lower runs first. Microsoft calls it `OrderGroup` and guarantees no order within one value (ties went by install order in my tests) |
+| +0x18 | lifetime | 1–4 |
+| +0x20 | event code | One of the 46 |
+| +0x60 | event config | Per-code `_ESP_*_CONFIG` (0x530 bytes for 1000, 0x158 for 7003): a scoping filter per object, and what to capture |
+| +0xA0 / +0x2A8 | actor thread / process config | Filter and capture on whoever performed the operation, on every code. The filter slot is 8 bytes in (+0xA8 / +0x2B0) |
+| +0x440 | EventModify | Modify kind: 1 handle create, 2 handle duplicate, 3 file create, 4 query-open (untested) |
+| +0x450 | action | 1 notify, 2 notify on completion, 3 no notify (with +0x440, a modify), 4 exclude, 5 deny, 6 allow, 7 match subrules, 8 tag and continue, 9 continue to the next subrule (subrule lists only) |
+| +0x458 | action object | The queue for a notifying action, or for 5 a disposition 1–5 with an optional queue at +0x460 |
+
+Filters come from one typed constructor per object (process, file object, registry key and a dozen more), `EspCreate<Object>Filter(propertyId, dataType, comparand, &filter)`, with the comparison (equals, not-equals, glob) in the comparand. They combine with `EspCreateAndFilter` / `Or` / `Xor` / `Not` and compile client-side (One interface, Part 1). A filter can also test membership in a collection (Collections), a set of values of one type (such as image names) that the client creates with `EspCreateCollection` and edits from user mode while rules use it. Kernel rules can't change it.
+
+The structures, offsets and event codes in this post come from my reverse engineering of `espclient.dll`. Microsoft's [preview API overview](https://learn.microsoft.com/en-us/windows/win32/wesp/wesp-api-overview) names the functions, actions and lifetimes, but gives no layouts or numeric codes.
+
+### A single-event rule
+
+The simplest rule decides on one event. This one, in the EDR's rule language, refuses PowerShell setting a value on one user's Run key. `RegistrySet` is exactly that operation, a value being set, and on a registry or file event `self` is the process doing the operation.
+
+```text
+rule "Registry Run Key Persistence via PowerShell" {
+    event: RegistrySet
+    when: registry.key iequals "\\registry\\user\\<SID>\\software\\microsoft\\windows\\currentversion\\run"
+          and self.ImageName iequals "powershell.exe"
+    action: deny
+}
+```
+
+A WESP rule targets exactly one event code, and `RegistrySet` names one operation, so this rule becomes one WESP rule, a deny (action 5) with disposition 2 on 7003. The key test goes in the event's config, and the image test in the filter slot of the actor process config (+0x2B0, in the descriptor table above). That filter reads the process's NT image path (property 20), so the compiler writes the name as the glob `*\powershell.exe`.
+
+```c
+ESP_STRING_COMPARAND key = { .Comparison = 3 /* case-insensitive glob, what the compiler emits for registry keys. No wildcard, so exactly this key */,
+    .Text = L"\\registry\\user\\<SID>\\software\\microsoft\\windows\\currentversion\\run" };
+ESP_FILTER f;
+EspCreateRegistryKeyFilter(1 /* NT key path */, 4 /* data type: string */, &key, &f);
+
+ESP_STRING_COMPARAND image = { .Comparison = 3 /* case-insensitive glob */, .Text = L"*\\powershell.exe" };
+ESP_FILTER who;
+EspCreateProcessFilter(20 /* NT image path */, 4 /* data type: string */, &image, &who);
+
+BYTE cfg[0x158] = {0};                        // _ESP_REG_SET_VALUE_KEY_CONFIG (7003)
+*(ESP_FILTER*)(cfg + 0x48) = f;               // the key's path filter slot
+
+ESP_RULE_DESCRIPTOR d = {0};                  // 0x468 bytes
+d.Order       = 5;                            // +0x10
+d.Lifetime    = 1;                            // +0x18
+d.EventCode   = 7003;                         // +0x20
+d.EventConfig = cfg;                          // +0x60
+d.ActorProcess.Filter = who;                  // +0x2B0  filter slot of the actor process config (+0x2A8)
+d.Action      = 5;                            // +0x450  deny
+d.Disposition = 2;                            // +0x458  STATUS_ACCESS_DENIED
+d.Queue       = queue;                        // +0x460  so the refused attempt is delivered
+EspCreateRule(&d, &rule);
+ESP_RULE_UPDATE add = { .Op = 1 /* add */, .Rule = rule };  // 0x18-byte entry
+EspUpdateRules(client, 0, 1, &add);           // one rule, one update
+```
+
+`reg add` first writes a `powershell -w hidden -File C:\Users\Public\update.ps1` autostart value, and it is allowed with no alert, because the writer is `reg.exe`, not PowerShell. The same command written by PowerShell's `Set-ItemProperty`, under another value name, then fails with "Attempted to perform an unauthorized operation" (access denied), and PowerShell's value never lands. The refused attempt is still delivered, so the alerts console logs the block and a "WESP EDR" toast names the rule.
+
+![A Run-key value written by reg.exe lands, then the same command written by PowerShell under another value name is refused by one WESP deny rule, with the block in the alerts console and the EDR toast](./img/live-poc1-single-event.png)
+
+### Correlation in the kernel
+
+Two building blocks do the kernel's share of correlation.
+
+| Building block | What it does |
+|---|---|
+| **Context keys** | Carry state from one event to a later one, on the objects the events touch |
+| **Subrule trees** | Route one event to the first of several related rules that matches |
+
+A **context key** is a small value (a number, a string, a byte blob, or a field copied from the event, such as its kernel time) that a rule attaches inline to an object the event touches (the new or acting process, the file stream, a registry key, a handle, or the client). A later rule, on any code, tests whether it is there and what it holds. The update is a 0x28-byte `ESP_CONTEXT_KEY_UPDATE` holding key id (0 to 0x7FFFFFFF), lifetime (1 or 2), operation (1 Create, 2 Set, 3 SetIfAbsent, 4 Delete, 5 Arith, from Add through Not) and value kind (1 u64, 2 string, 3 binary, 4 a field bound from the event). A filter reads key K as property `0x80000000 | K` of the holder, and keys are private to their client.
+
+In the kernel a multi-stage rule is a chain of keys, where each stage sets a key and the next stage tests it (Blocking an attack in progress, Part 3). Some of the engine's sequences compile to that. "Watch this process from now on" stays in the kernel as a key on the process, while a set chosen by user-mode logic, such as a list of image names, is a collection the client fills (Collections).
+
+### Subrule trees
+
+A subrule tree organizes one event's rules. The parent is a rule with action 7, "match subrules", a count at +0x458 and an array of rule handles at +0x460. Children are built with `EspCreateRule` but never installed alone. At install the kernel refuses a child of another event type and, by my reading of the code, one with a different lifetime or that notifies on completion.
+
+- **The parent is a shared precondition.** If it fails, no child runs.
+- **The first matching child wins.** It applies its own key updates and notifies under its own rule GUID, queue and captured fields, so user mode knows which branch fired. Each child is a full rule, so one tree can refuse one branch and only report another.
+- **A matching parent ends the client's scan even if no child matched,** unless the last child is an unfiltered tag-and-continue (action 8), which makes the tree see-through, so the scan resumes at the next top-level rule.
+- **Children see the parent's key update in the same pass,** and a child can itself be a tree. Nothing refused the depths I tried. A 64-level chain and one tree of 8,193 rules installed and fired (a nested example follows in the next section).
+- **Children travel with the parent.** You pass only the parent to `EspUpdateRules`, and `espclient.dll` sends every descendant in the same update, ahead of it.
+- **You change a child by replacing the parent.** Disabling or removing a child's GUID fails and the child keeps firing, and a child changed while the old one is installed needs a new GUID.
+
+### Keys and a subrule tree in one rule file
+
+The next rule file uses both. Each key is a label on a process, read by later rules (`creator has-key`) and gone when the process exits, so nothing needs cleaning up. The keys record where a process came from, and the tree decides what to do with each thing it starts. In the rule file, on a process start `self` is the new process and `creator` is the process that started it, and `monitor` and `alert` are the two reporting actions, one recording a match and one raising an alert.
+
+![One rule file becomes two kernel tag rules and a subrule tree](./img/keys-and-tree-to-kernel.png)
+
+*Figure 4. Two tagging rules and a tree become two kernel tag rules and a kernel tree with three children.*
+
+A new script host gets `script_host`, and a `cmd.exe` it starts gets `script_shell` (both rules also run as user-mode monitors). Anything that `cmd.exe` starts meets the tree. PowerShell is refused inline, so the create fails and PowerShell never runs (ETW still logs a start and then a stop, kernel code 3 in Part 3). `cmd` prints "Access is denied.", and the refused attempt is still delivered under the deny child's GUID. A recon tool runs and is reported under its own subrule. The compiler follows key chains. When a kernel rule reads a key, the rule that sets it becomes a kernel tag rule too (`script_host` here), so the kernel never tests a key that only user mode sets.
+
+Live, PowerShell from the script's `cmd` was refused (exit status `0xC0000022`), and whoami, systeminfo and ipconfig from it ran and were each reported. PowerShell from a normal shell, or straight from the script host without the `cmd` hop, ran with no alert. The chain decides, not the command line, because the deny reads one `script_shell` key on the creator, with no ancestry walk.
+
+![Double-clicking Invoice_December.js in a Downloads folder. The recon commands are reported in the alerts console, the PowerShell start is refused in the kernel and a toast names the rule, and the script shows its fake "file may be damaged" error](./img/live-poc2-keys-and-tree.gif)
+
+Trees nest. To split PowerShell by command line inside the same chain gate, the tree's PowerShell child (Figure 4) becomes a nested tree (a group), renamed here.
+
+```text
+subrule "PowerShell from a Script's Shell" {
+    when: self.ImageName iequals "powershell.exe"
+    subrule "Encoded PowerShell" {
+        when: self.CommandLine glob "* -enc*"
+        action: deny
+    }
+    subrule "Other PowerShell" {
+        when: self.ImageName iequals "powershell.exe"
+        action: alert
+    }
+}
+```
+
+The group's test is one more shared precondition, and each leaf reports under its own GUID. The scan never returns to an outer list, so a matching inner parent with no matching child ends the scan like a top-level one (Subrule trees). A group that must always report therefore ends in a catch-all, here "Other PowerShell" (the rule language requires a `when` on every subrule, hence the repeated test). Kernel globs ignore case, so `-EncodedCommand` matches too, and a real rule would also list `-e` and `-ec`. Live, encoded PowerShell from the script's `cmd` was refused under "Encoded PowerShell", plain PowerShell from it ran, reported under "Other PowerShell", and the same encoded command from a normal shell ran with no alert.
+
+### Keys on files: a file join
+
+Keys can sit on files too. The sequence in Figure 5 detects this. **An Office application creates or replaces a file, and that same file is started as a program within two minutes.** `by: file` makes the written file itself the join, so the key goes on its stream.
+
+![One rule becomes kernel rules](./img/dsl-rule-to-kernel.png)
+
+*Figure 5. One sequence becomes a kernel tag rule (stage 1) and a kernel check rule (stage 2). Only the alert and the clean-up stay in user mode.*
+
+The tag fires on 2001, once the file's stream exists. The kernel compares the window at program start, and the engine sweeps old keys every 30 s only to free memory. Live, with a lab program standing in for Word, starting the written file a moment later raised the alert. Another file, another writer or a late start did not. With `action: deny`, scoped to a lab folder, the written program failed to start with error 5 (access denied), with no kill needed.
+
+With the `identity: object` option the write rule also stores the writer's process ID in a second key on the written file's stream (value kind 4 again), so the alert names the writer as read back from the kernel. In the deny form of this sequence the refusal is tied to the written file itself (the key sits on its stream), and a copy is a different file with no key. Live, the program written by the Word stand-in and started inside the window was refused every time, while a file from another writer and a copy ran.
+
+### What I learned about keys
+
+**Where a key lives decides how long it lasts** (each holder tested live).
+
+| Key held on | Lasts |
+|---|---|
+| A registry key | One event only, even on the same handle |
+| A registry key handle, or a file handle | While that handle is open |
+| A process | Until it exits |
+| A file's data stream | Usually as long as the file (I saw it dropped while the file existed, by my reading once the system released the file's stream state). Every handle to it sees the key |
+| The client | Until it disconnects (or across a reconnect, at lifetime 2) |
+
+A lifetime-1 key also vanishes when the client disconnects.
+
+- **Persistent rules (lifetime 3 or 4) survive a reboot, but keys never do,** so a reboot disarms an armed chain.
+- **No cap observed.** 10,000 keys on one process all came back.
+
+### Collections: sets the client fills
+
+A **collection** is a set of values that a client keeps in the kernel, so one rule can ask whether a value is in the set instead of needing one rule per value. It holds numbers, strings or byte blobs (I tested numbers and strings). A string collection matches whole entries or, with its glob flag, wildcard patterns, and it ignores case unless it is created with its case-sensitive flag.
+
+- **A filter tests membership.** `EspCreateCollection` returns a handle, and a filter compares a property against that handle where it would otherwise name one value. Live, a registry key path, the acting process's image path and a new process's image path each matched a string collection, and the acting process's ID matched a numeric one.
+- **The rule uses the live set, not a copy.** Only the collection's identity travels with the rule, so entries added or removed with `EspUpdateCollection`, or a whole set replaced, change what the installed rule matches without reinstalling it. Adding an entry that is already there fails the update and leaves the set as it was, so the client tracks what it has sent and pushes only the changes.
+- **A rule can use only a collection at least as durable as itself.** Collections take lifetimes 1 to 3, like queues. A lifetime-3 collection used by a lifetime-3 rule came back after a reboot with its entries and still matched. A collection that no rule uses is gone as soon as its last handle closes, whatever its lifetime.
+
+The live blocklist (Blocking an attack in progress, Part 3) is one rule built this way.
+
+---
+
+## Part 3: What building on it showed me
+
+### Deciding inside the kernel
+
+#### Kernel or user mode?
+
+A kernel rule runs on the operation's own thread, so every operation it sees pays for whatever it asks, and it has to be cheap.
+
+| | Kernel rule (inside WESP) | User-mode logic |
+|---|---|---|
+| When it decides | During the operation | After the event is delivered |
+| Can it block? | Yes, on the 32 deny-capable codes | No, it can only react |
+| Short time windows and counts | Yes, checked when the next event arrives | Yes |
+| Timers, building sets of values, enriched history, network | No | Yes |
+
+> **Rule of thumb.** Logic and correlation go in user mode. Push into the kernel only cheap pre-filters and the blocks that must win the race, and make them exact matches where you can.
+
+For file opens the compiler writes that kernel pre-filter itself, the OR of the path tests of every rule that reads file opens. If it can't prove the OR covers them all, it leaves file opens unfiltered. It refuses a kernel deny without a specific scope (an image, a path or a registry key), and every process-start deny chain exempts the system's core images and the agent itself by full path. A matching kernel deny can't be overridden from user mode, so a careless one can break the system.
+
+Before building an event, the file-create sensor checks for a client rule on that event type, and with none the check is two memory loads and the operation goes on. A deny there fails the open like this.
+
+<KernelCode n={2} card={{"headers":{"":"wesp.sys · deny path: rule scan → EspFsFilePreCreate → minifilter pre-create · build 29716 · condensed"},"segments":[{"type":"code","letter":"","lang":"c","code":"outcome = rule->disposition;                      // a deny rule: client disposition - 1, fixed at install\nif (outcome < 5) {                                // file-create sensor\n    status = g_disposition_status[outcome];       // client 2 is ACCESS_DENIED\n    Data->IoStatus.Status = status;               // minifilter pre-create callback\n    return FLT_PREOP_COMPLETE;                    // the create fails right here\n}\n/* else: no verdict, the create is passed on */","marks":{"0":{"glyphs":["①"],"band":true},"1":{"glyphs":[],"band":true},"2":{"glyphs":[],"band":true},"3":{"glyphs":["②"],"band":true},"4":{"glyphs":[],"band":true}}}],"after":[]}}>
+
+- ① L1–3, the install-time disposition is mapped by a five-entry table to an NTSTATUS, with 1 virus infected, 3 not found, and 2, 4 and 5 access denied. Values 4 and 5 are accepted only for boot-driver loads, and the EDR's rules use 2.
+- ② L4–5, the minifilter completes the request with that status, inside the caller's own call.
+
+</KernelCode>
+
+*Kernel code 2. A deny never leaves the kernel. By my reading there is no synchronous user-mode verdict on these builds.*
+
+A refused process still reaches ETW, because of where the notify callbacks sit.
+
+<KernelCode n={3} card={{"headers":{"":"ntoskrnl · PspInsertThread · build 29716 · condensed"},"segments":[{"type":"code","letter":"","lang":"c","code":"if (first_thread) {\n    if (PerfGlobalGroupMask & 1)\n        EtwTraceProcess(Process, 0x301);              // ProcessStart\n    status = PspCallProcessNotifyRoutines(Process, ...); // WESP's 1000 runs here\n}\nif (PerfGlobalGroupMask & 2)\n    EtwTraceThread(Thread, ...);                      // ThreadStart, even on deny\nif (status < 0) {                                 // deny: no thread handle is created\n    Thread->ExitStatus = status;\n    KeRequestTerminationThread(Thread);               // the create fails\n}","marks":{"5":{"glyphs":["①"],"band":true},"6":{"glyphs":[],"band":true},"7":{"glyphs":[],"band":true},"8":{"glyphs":[],"band":true},"9":{"glyphs":[],"band":true},"10":{"glyphs":[],"band":true}}}],"after":[]}}>
+
+- ① L6–11, the first thread's start is still traced, and only then is the thread terminated with the deny status.
+
+</KernelCode>
+
+*Kernel code 3. ETW reports the start before WESP decides.*
+
+Live, every refused process still showed in kernel-process ETW as a start, a thread start and image loads, then the stop.
+
+#### Blocking an attack in progress
+
+WESP can block an attack's last step only if the kernel is armed first, because a user-mode kill lands after the program has run. For an ordered chain, each early step is a kernel tag rule, gated on the previous step's key, that sets a key on the object the next step will touch, and the last step is a deny gated on the last key. Keys work across event types, so a lab chain walked file write → process start → registry write → handle open in kernel rules alone. Nothing in the kernel fires when a chain breaks, so user mode deletes a broken chain's key. In my probes a missing step, the wrong order or a deleted key never completed the chain.
+
+When order doesn't matter, one key can hold the whole attack as a stage machine. The rule language's `stages` block keeps one numeric key per attack on the acting process, one bit per step. Each step's tag rule ORs in its bit, a `clear` step removes it, and the final step is a deny requiring every bit. Live, a start from a lab folder was refused once one process had done both steps (a registry write and a file drop), in either order, and it ran after only one step, after a `clear`, or with the steps split across two processes.
+
+**Arm in advance where you can.** A pushed rule takes effect in about a quarter of a millisecond on a quiet VM, yet a deny pushed in reaction blocked the next step every time only when that step came at least 5 ms later, and only some of the time, depending on load, when it came within 2 ms. A chain armed in advance blocked every time. When you must push, change a key or a collection rather than a rule, since those take effect faster than a new rule.
+
+- **Swap a rule in one update.** Replacing in place left no gap, but removing then adding in two calls did.
+- **Rules are not indexed.** A registry write checks every rule on its own event code, so put many targets of one kind in one rule plus a collection.
+- **A live blocklist is that pattern.** The rule language's `blocklist` block is one process-create deny on "new image path in a collection" (Collections, Part 2), filled from a text file of path globs. The agent sends only changed entries (`EspUpdateCollection`), so a newly listed program was refused about a quarter of a second after the file was saved, mostly the file poll. As a persistent collection it keeps refusing while the agent is dead. With no content-hash property on a process or file, a hash blocklist needs user-mode hashing.
+- **Scope by key, not process ID.** A PID-scoped rule outlived its process and denied the next unrelated process given that ID.
+
+#### Scanning before a program runs
+
+The kernel never waits for the client, so a scan can't hold a program's start, and YARA-before-run has to be built as kernel state instead. A tag rule **marks** new or replaced files in a watched folder "unscanned", a process-create deny **gates** files with the mark, and the scanner **releases** clean ones by deleting it. Live, a clean file ran and a matching one was refused with an alert naming the YARA rule. But a start that beats the scan is refused and has to retry, a reboot clears every mark, and only process creation is gated, so I'm still working out how practical this is.
+
+#### Allowing by signature
+
+A process-create rule can test the new image's signing level. That is the level Windows cached for the file when it last checked its signature, not a fresh check, and many files have none yet (on my VM even System32's `whoami.exe`). A test on a missing level is never true, even under a NOT, so the obvious deny, "in this folder AND NOT level ≥ L", lets every unchecked file through.
+
+The working form uses two rules and the first-match scan (kernel code 1). A notify rule on "in this folder AND level ≥ L" comes first and ends the scan for signed files, and a plain deny on the folder catches the rest. The rule language's `protect` block writes this pair from `allow: signing-level >= L`. It fails closed, so a correctly signed file that Windows has not checked yet is refused too. Live, copies of `whoami.exe` and `cmd.exe` in the guarded folder were refused, and the same files ran outside it.
+
+#### Trimming handle rights
+
+Handle create (8000) and duplicate (8001) take only a modify rule (The event model, Part 1). By my reading, a handle open can't be refused because the Windows object callback behind 8000 and 8001 can't fail it, only change the access asked for, which is all WESP exposes. A modify rule (action 3, `EventModify` 1 or 2) makes the kernel rewrite the desired access to `(access | or) & ~clear`. Stripping memory-read rights from handles to a lab process made reads fail every time, and stripping write, operation and create-thread rights stopped a lab injection at its first step. An inherited handle, or one opened before the rule, keeps its rights. Only the first matching modify rule per client applies to an event, and the rewrite is silent. Detecting instead ("a handle open, then a remote thread") failed, because it matched every normal process creation and never matched the lab injection.
+
+### What the events really tell you
+
+#### Every field of all 46 event types
+
+All 46 fired, 44 with every field on, the volume mount without the file object (below), and the boot-driver load only under an early-boot rule that asks for fewer fields at once (At boot, Part 1).
+
+- **A capture choice can silently narrow delivery.** Asking for stream details on a file rule stops WESP delivering pipe, mailslot and volume operations to that rule, with no error. By my reading the stream setting is scope, not capture, so it also filters which objects match. A volume-mount rule asking for the file object gets nothing (a mount has none yet).
+- **In-flight events report attempts, not outcomes.** A hive replace fired for a file that didn't exist.
+- **Transaction commits were attributed to System in my tests (rollbacks to the caller).** Join on the transaction ID back to the writes.
+- **Thread starts carry the start address's memory region** (protection, type), a direct test for a thread starting in private executable memory.
+
+#### Ancestry: a snapshot of what still exists
+
+By my reading, one stance runs through WESP, reading live state when the event is built and computing nothing ahead of time. Ancestry and the cached signing level both follow from it.
+
+Any event can carry its actor's ancestors, collected one parent hop at a time (kernel code 4). I saw no kernel depth cap. A request for 128 generations returned every ancestor still reachable, every time, costing the operating thread about 3.3 µs per generation on a quiet VM. Nested parent configs name each generation's properties (process ID, start key, image, command line, …), and `espclient.dll` flattens them. Each entry points to its parent, with no depth field.
+
+<KernelCode n={4} card={{"headers":{"":"wesp.sys · ProcessArgument::parent_process · build 29716 · condensed"},"segments":[{"type":"code","letter":"","lang":"c","code":"parent = arg->cached_parent;                            // already looked up for this event\nif (parent) return parent;\npid = PsGetProcessInheritedFromUniqueProcessId(child);  // the parent recorded at creation\nif (PsLookupProcessByProcessId(pid, &pp) < 0)           // works while anything references it\n    return NULL;                                        // gone: the chain just ends\nif (PsGetProcessStartKey(child) <= PsGetProcessStartKey(pp))\n    return NULL;                                        // the ID now names a younger process\nreturn arg->cached_parent = wrap(pp);                   // cached on the child for this event","marks":{"5":{"glyphs":["①"],"band":true},"6":{"glyphs":[],"band":true}}}],"after":[]}}>
+
+- ① L6–7, a parent must be older than its child, so a reused ID cuts the chain.
+
+</KernelCode>
+
+*Kernel code 4. One hop. The walk stops silently, so a cut chain looks complete.*
+
+| What happened | What the event carries |
+|---|---|
+| An ancestor exited | Cut there, and live ancestors above the cut are lost too |
+| It exited, but a handle to it is held | The full chain, exited ancestor in place |
+| It exited normally, and nobody holds it | Gone within milliseconds |
+| It crashed | Kept while Windows error reporting holds it, then cut |
+| Its process ID was reused | Cut, and the new process with that ID is never attached |
+| Started via a broker (task, service, WMI, COM, Explorer) | The broker's chain, ending at a system process and looking complete |
+
+Here is one real process creation. A `cmd.exe` opened from Explorer runs PowerShell, which uses `cmd /c start` to launch a hidden PowerShell that runs `whoami`. That `cmd` exits once it has started the hidden PowerShell, and nothing holds it.
+
+```text
+Delivered with the event (new process first)   What was really there
+   6080  whoami.exe                             6080  whoami.exe      new (this event)
+  10024  powershell.exe                        10024  powershell.exe  running (hidden)
+  (list ends here, no marker)                   3608  cmd.exe         exited
+                                                1840  powershell.exe  running
+                                                2704  cmd.exe         running
+                                                5100  explorer.exe    running
+```
+
+The engine keeps its own user-mode process tree, keyed by process ID and create time, seeded from a snapshot at agent start. For the event above it had every process up to `explorer.exe`. I set it to keep an exited process for ten minutes, and longer while any descendant runs. In my tests the event's chain was cut unless something still held the exited ancestor, while the tree recovered the true lineage in every exit and ID-reuse case. It can't see across a broker, or processes that exited before the agent started.
+
+Ask for 12 to 16 generations of process ID, start key and image. A short chain not ending at a system process was cut, so fill it from the tree. Kernel rules can walk the chain too, at a cost per generation, so gate that behind a selective filter.
+
+### Boot-time protection, and when the agent dies
+
+- **At boot, no agent is needed.** With persistent deny rules on lab paths (a registry write and a file create), the write and the create were refused from every user-mode point in the boot I tried (a native program run during boot, early services, a start-up scheduled task and a Run-key program), in both test boots.
+- **Early-boot rules act before `wesp.sys` exists.** An early-boot registry deny refused a boot-start driver's write about 5.5 s after Windows logged "OS started", while a lifetime-3 deny on the same kind of key did nothing until `wesp.sys` loaded. The early-boot rule then keeps enforcing at runtime, one notification per write.
+- **Boot events wait for you.** A persistent queue delivered every event from boot, early-launch ones included, as normal notifications when the agent connected 70 to 140 s after boot, each with its boot-time kernel time. Early-launch events and driver loads show System as the actor, later user-mode writes the real writer. The backlog is bounded by the queue size you choose.
+- **When the agent dies,** lifetime-2 and persistent rules kept enforcing (The client library, Part 1).
+- **Events raised while the agent is down wait too.** Persistent queues held them and delivered them on restart. In my kill-and-restart cycles, writes and process starts made with no agent running reached the restarted agent and alerted, without duplicates. With lifetime-1 queues none arrived.
+
+### Takeaways for detection engineers
+
+- **An ETW process start followed by a stop with the deny's exit status is a block,** not a crash. The process's own code never ran.
+- **Sort WESP notifications by instance number,** not by arrival. Events from different queues can arrive out of order.
+- **A process chain that ends short of a system process was cut.** Fill it from your own process tree.
+- **Arm denies before the attack.** A deny pushed after one step won the race every time only when the next step came at least 5 ms later.
+- **A test on a missing signing level is never true,** even under a NOT, so allowing by signature takes a notify rule above a plain deny.
+
+---
+
+## Limits and what's still needed
+
+WESP turns an EDR from a kernel-driver problem into mostly a detection-engine problem. Deciding what must happen during the operation, and building everything that can wait, is still yours. Every signal you ask for costs you per event, and four things shape the rest of the work.
+
+- **WESP never waits for the client.** Process starts and file opens ran at normal speed while the client stopped reading or after it was killed, and the events arrived once it read again. The flip side is that nothing the client decides can hold an operation, so whatever must be stopped has to be armed in the kernel beforehand.
+- **Event order is approximate.** Events delivered through different queues can arrive out of order, and kernel time (At runtime, Part 1) resolves only to one timer tick. The instance number still gives the order the kernel built them in, but a client that needs order must hold events briefly before stateful rules act, at a latency cost.
+- **A key held on the client is one machine-wide slot,** one value per key id, not one per process or file.
+- **Everything here ran with test signing on.** A shipping product runs as a protected, Microsoft-signed client with test signing off, and none of these results were checked in that setup.
+
+The engine still needs **AMSI**, a proper **YARA** implementation, **cloud** reputation and **external brains** such as a machine-learning model. It is designed to take decision sources like these without changing existing rules.
+
+I tested the EDR live on Windows Insider build 10.0.29716.1013 in one test-signed lab VM, and both proof-of-concept captures come from it. The `wesp_elam.sys` reversing started on build 29667, and I diffed it, re-checked its `DriverEntry` order and boot-driver rule checks, and tested its boot behaviour live on the later builds. These are preview builds, and details may change.
+
+## References
+
+- Microsoft, [Windows endpoint security platform (WESP) API overview (preview)](https://learn.microsoft.com/en-us/windows/win32/wesp/wesp-api-overview)
+- marcosd4h, [wesp-research](https://github.com/marcosd4h/wesp-research)
+- Jonny Johnson, [A First Look Inside the Windows Endpoint Security Platform](https://jonny-jhnson.dev/blog/a-first-look-inside-the-windows-endpoint-security-platform/)
+- 0xdbgman, [WESP: MS's New Way to Build EDRs](https://0xdbgman.github.io/posts/wesp-ms-new-way-to-build-edrs/)

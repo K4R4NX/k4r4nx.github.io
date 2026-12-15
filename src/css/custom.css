@@ -391,3 +391,12 @@ article a[class*='tagRegular'], article a[class*='tagWithCount'] { color: var(--
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 
+
+/* ---------- Reading progress line on posts (src/clientModules/readingProgress.js) ---------- */
+.reading-progress {
+  position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 1000;
+  transform-origin: 0 50%; transform: scaleX(0);
+  background: linear-gradient(90deg, var(--c-cyan), var(--c-pink));
+  box-shadow: 0 0 8px color-mix(in srgb, var(--c-cyan) 60%, transparent);
+  pointer-events: none;
+}
